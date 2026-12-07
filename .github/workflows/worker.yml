@@ -1,0 +1,128 @@
+name: Bot worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      short_shift:
+        description: Use a short first shift to verify the handoff
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  actions: write
+
+concurrency:
+  group: bot-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    if: github.ref == 'refs/heads/main' && vars.WORKER_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Install runtime
+        timeout-minutes: 5
+        run: sudo apt-get -o Acquire::Retries=2 update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Restore private application and settings
+        env:
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/worker-key"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          ssh_command="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -i $RUNNER_TEMP/worker-key"
+          printf 'GIT_SSH_COMMAND=%s\n' "$ssh_command" >> "$GITHUB_ENV"
+          export GIT_SSH_COMMAND="$ssh_command"
+          git clone --quiet --single-branch --branch main "git@github.com:$PRIVATE_REPO.git" "$RUNNER_TEMP/app"
+          git clone --quiet --single-branch --branch runtime-state "git@github.com:$PRIVATE_REPO.git" "$RUNNER_TEMP/state"
+          git -C "$RUNNER_TEMP/state" config user.name "Bot worker"
+          git -C "$RUNNER_TEMP/state" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp "$RUNNER_TEMP/state/settings.json" "$RUNNER_TEMP/settings.json"
+          python -m json.tool "$RUNNER_TEMP/settings.json" > /dev/null
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip --quiet install -r "$RUNNER_TEMP/app/requirements.txt"
+      - name: Run and save the shift
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_USER_ID: ${{ secrets.OWNER_USER_ID }}
+          SHORT_SHIFT: ${{ inputs.short_shift }}
+        run: |
+          set -euo pipefail
+          test -n "$BOT_TOKEN" && test -n "$OWNER_USER_ID"
+          export SETTINGS_PATH="$RUNNER_TEMP/settings.json"
+          export READY_PATH="$RUNNER_TEMP/poll-ready"
+          cd "$RUNNER_TEMP/app"
+          duration=19080
+          if [[ "$SHORT_SHIFT" == true ]]; then duration=120; fi
+
+          save_state() {
+            if cmp -s "$SETTINGS_PATH" "$RUNNER_TEMP/state/settings.json"; then return; fi
+            python -m json.tool "$SETTINGS_PATH" > /dev/null
+            cp "$SETTINGS_PATH" "$RUNNER_TEMP/state/settings.json"
+            git -C "$RUNNER_TEMP/state" add settings.json
+            git -C "$RUNNER_TEMP/state" commit --quiet -m "Save bot settings"
+          }
+          push_state() {
+            save_state
+            for attempt in 1 2 3; do
+              if git -C "$RUNNER_TEMP/state" push --quiet origin runtime-state; then return; fi
+              sleep 3
+            done
+            return 1
+          }
+          stop_worker() {
+            if kill -0 "$worker" 2>/dev/null; then
+              kill -TERM "$worker"
+              for attempt in $(seq 1 160); do
+                if ! kill -0 "$worker" 2>/dev/null; then break; fi
+                sleep 1
+              done
+              if kill -0 "$worker" 2>/dev/null; then
+                kill -KILL "$worker"
+              fi
+            fi
+            wait "$worker"
+          }
+          "$RUNNER_TEMP/venv/bin/python" -u bot.py > "$RUNNER_TEMP/worker.log" 2>&1 &
+          worker=$!
+          trap 'stop_worker || true; push_state || true' EXIT
+          for attempt in $(seq 1 75); do
+            if [[ -f "$READY_PATH" ]]; then break; fi
+            kill -0 "$worker" 2>/dev/null || break
+            sleep 1
+          done
+          if [[ ! -f "$READY_PATH" ]]; then
+            echo "::error::The worker did not complete its first Telegram poll."
+            exit 1
+          fi
+          echo "Telegram polling is active."
+          push_state
+          until_time=$((SECONDS + duration))
+          while (( SECONDS < until_time )); do
+            sleep 10
+            if ! kill -0 "$worker" 2>/dev/null; then
+              echo "::error::The worker stopped before the end of the shift."
+              exit 1
+            fi
+            if ! cmp -s "$SETTINGS_PATH" "$RUNNER_TEMP/state/settings.json"; then
+              push_state
+            fi
+          done
+          stop_worker
+          push_state
+          trap - EXIT
+          echo "Shift stopped and settings saved."
+      - name: Start the next shift
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run worker.yml --repo "$GITHUB_REPOSITORY" --ref main; then exit 0; fi
+            sleep 5
+          done
+          exit 1
